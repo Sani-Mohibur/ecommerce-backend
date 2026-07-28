@@ -15,6 +15,7 @@ import permissionRoutes from './modules/permission/permission.routes';
 import roleRoutes from './modules/role/role.routes';
 import userRoutes from './modules/user/user.routes';
 import mediaRoutes from './modules/media/media.routes';
+import dashboardRoutes from './modules/dashboard/dashboard.routes';
 import categoryRoutes from './modules/category/category.routes';
 import brandRoutes from './modules/brand/brand.routes';
 import attributeRoutes from './modules/attribute/attribute.routes';
@@ -39,9 +40,15 @@ if (env.STORAGE_PROVIDER === 'local') {
 const apiRouter = express.Router();
 
 apiRouter.use('/auth', authRoutes);
+
+import { authGuard, activeUserGuard } from './common/middleware/auth.middleware';
+
+apiRouter.use(authGuard);
+apiRouter.use(activeUserGuard);
 apiRouter.use('/permissions', permissionRoutes);
 apiRouter.use('/roles', roleRoutes);
 apiRouter.use('/users', userRoutes);
+apiRouter.use('/dashboard', dashboardRoutes);
 apiRouter.use('/media', mediaRoutes);
 apiRouter.use('/categories', categoryRoutes);
 apiRouter.use('/brands', brandRoutes);
