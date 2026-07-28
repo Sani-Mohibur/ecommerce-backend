@@ -1,5 +1,5 @@
 import { v2 as cloudinary, UploadApiResponse } from 'cloudinary';
-import { env } from '../../config/env';
+import { env } from '../config/env';
 
 // Configure Cloudinary
 if (env.STORAGE_PROVIDER === 'cloudinary') {

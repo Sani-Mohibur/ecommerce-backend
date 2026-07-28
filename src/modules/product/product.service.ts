@@ -4,20 +4,24 @@ import { generateSlug } from '../../common/utils/slug';
 import { getPaginationParams, buildPaginationMeta } from '../../common/utils/pagination';
 import { CreateProductInput, UpdateProductInput, ProductListQuery } from './product.schema';
 
-// Helper to include standard product relations
-const productInclude = {
-  category: { select: { id: true, name: true, slug: true } },
+import { Prisma } from '@prisma/client';
+
+const productInclude: Prisma.ProductInclude = {
+  categories: {
+    include: {
+      category: { select: { id: true, name: true, slug: true } }
+    }
+  },
   brand: { select: { id: true, name: true, slug: true } },
   media: {
     include: { media: { select: { id: true, thumbnailUrl: true, publicUrl: true } } },
-    orderBy: { displayOrder: 'asc' },
-  },
-  attributes: {
-    include: { attribute: { select: { id: true, name: true, type: true } } },
+    orderBy: { sortOrder: 'asc' as const },
   },
   variants: {
     include: {
-      image: { select: { id: true, thumbnailUrl: true, publicUrl: true } },
+      media: {
+        include: { media: { select: { id: true, thumbnailUrl: true, publicUrl: true } } },
+      },
       attributeValues: {
         include: { attributeValue: { select: { id: true, value: true, attributeId: true } } },
       },
@@ -41,7 +45,9 @@ export class ProductService {
     if (query.brandId) where.brandId = query.brandId;
     if (query.isPublished !== undefined) where.isPublished = query.isPublished === 'true';
     if (query.isFeatured !== undefined) where.isFeatured = query.isFeatured === 'true';
-    if (query.type) where.type = query.type;
+    if (query.type) {
+      where.hasVariants = query.type === 'VARIABLE';
+    }
 
     const [products, total] = await Promise.all([
       prisma.product.findMany({
@@ -55,7 +61,10 @@ export class ProductService {
     ]);
 
     return {
-      data: products,
+      data: products.map((p) => ({
+        ...p,
+        type: p.hasVariants ? 'VARIABLE' : 'SIMPLE',
+      })),
       meta: buildPaginationMeta(total, page, limit),
     };
   }
@@ -70,7 +79,10 @@ export class ProductService {
       throw new NotFoundError('Product not found');
     }
 
-    return product;
+    return {
+      ...product,
+      type: product.hasVariants ? 'VARIABLE' : 'SIMPLE',
+    };
   }
 
   async create(input: CreateProductInput) {
@@ -101,22 +113,29 @@ export class ProductService {
 
     return prisma.$transaction(async (tx) => {
       // 1. Create Base Product
+      const generatedSku = input.sku || `VAR-${slug}-${Date.now()}`;
+      
       const product = await tx.product.create({
         data: {
           name: input.name,
           slug,
-          description: input.description,
+          longDescription: input.description,
           shortDescription: input.shortDescription,
-          type: input.type,
-          categoryId: input.categoryId,
+          hasVariants: input.type === 'VARIABLE',
           brandId: input.brandId,
-          isPublished: input.isPublished,
-          isFeatured: input.isFeatured,
+          isActive: input.isPublished ?? false,
+          isFeatured: input.isFeatured ?? false,
           
           // Simple fields
-          basePrice: input.type === 'SIMPLE' ? input.basePrice : null,
-          sku: input.type === 'SIMPLE' ? input.sku : null,
+          price: input.type === 'SIMPLE' ? input.basePrice : null,
+          sku: generatedSku,
           stock: input.type === 'SIMPLE' ? (input.stock || 0) : null,
+
+          categories: {
+            create: {
+              categoryId: input.categoryId
+            }
+          }
         },
       });
 
@@ -132,15 +151,7 @@ export class ProductService {
         });
       }
 
-      // 3. Attach Attributes (for variable products)
-      if (input.type === 'VARIABLE' && input.attributeIds) {
-        await tx.productAttribute.createMany({
-          data: input.attributeIds.map((attributeId) => ({
-            productId: product.id,
-            attributeId,
-          })),
-        });
-      }
+
 
       // 4. Create Variants
       if (input.type === 'VARIABLE' && input.variants) {
@@ -151,9 +162,19 @@ export class ProductService {
               sku: variant.sku,
               price: variant.price,
               stock: variant.stock,
-              imageId: variant.imageId,
             },
           });
+
+          if (variant.imageId) {
+            await tx.productMedia.create({
+              data: {
+                productId: product.id,
+                variantId: createdVariant.id,
+                mediaId: variant.imageId,
+                isPrimary: true,
+              }
+            });
+          }
 
           // Link attribute values to this variant
           await tx.variantAttributeValue.createMany({
@@ -165,10 +186,15 @@ export class ProductService {
         }
       }
 
-      return tx.product.findUnique({
+      const createdProduct = await tx.product.findUnique({
         where: { id: product.id },
         include: productInclude,
       });
+
+      return {
+        ...createdProduct,
+        type: createdProduct?.hasVariants ? 'VARIABLE' : 'SIMPLE',
+      };
     });
   }
 
@@ -182,10 +208,10 @@ export class ProductService {
     }
 
     // Validate SKU changes
-    if (product.type === 'SIMPLE' && input.sku && input.sku !== product.sku) {
+    if (!product.hasVariants && input.sku && input.sku !== product.sku) {
       await this.checkSkuExists(input.sku);
     }
-    if (product.type === 'VARIABLE' && input.variants) {
+    if (product.hasVariants && input.variants) {
       // Collect new SKUs from variants that don't match existing variants
       const existingVariants = await prisma.productVariant.findMany({ where: { productId: id } });
       const existingSkus = existingVariants.map(v => v.sku);
@@ -199,19 +225,17 @@ export class ProductService {
 
     return prisma.$transaction(async (tx) => {
       // 1. Update Base Product
-      const updateData: any = {
-        name: input.name,
-        slug: input.slug,
-        description: input.description,
-        shortDescription: input.shortDescription,
-        categoryId: input.categoryId,
-        brandId: input.brandId,
-        isPublished: input.isPublished,
-        isFeatured: input.isFeatured,
-      };
+      const updateData: any = {};
+      if (input.name !== undefined) updateData.name = input.name;
+      if (input.slug !== undefined) updateData.slug = input.slug;
+      if (input.description !== undefined) updateData.longDescription = input.description;
+      if (input.shortDescription !== undefined) updateData.shortDescription = input.shortDescription;
+      if (input.brandId !== undefined) updateData.brandId = input.brandId;
+      if (input.isPublished !== undefined) updateData.isActive = input.isPublished;
+      if (input.isFeatured !== undefined) updateData.isFeatured = input.isFeatured;
 
-      if (product.type === 'SIMPLE') {
-        if (input.basePrice !== undefined) updateData.basePrice = input.basePrice;
+      if (!product.hasVariants) {
+        if (input.basePrice !== undefined) updateData.price = input.basePrice;
         if (input.sku !== undefined) updateData.sku = input.sku;
         if (input.stock !== undefined) updateData.stock = input.stock;
       }
@@ -220,6 +244,13 @@ export class ProductService {
         where: { id },
         data: updateData,
       });
+
+      if (input.categoryId !== undefined) {
+        await tx.productCategory.deleteMany({ where: { productId: id } });
+        await tx.productCategory.create({
+          data: { productId: id, categoryId: input.categoryId }
+        });
+      }
 
       // 2. Replace Media if provided
       if (input.mediaIds !== undefined) {
@@ -236,23 +267,12 @@ export class ProductService {
         }
       }
 
-      // 3. Replace Attributes (Variable only)
-      if (product.type === 'VARIABLE' && input.attributeIds !== undefined) {
-        await tx.productAttribute.deleteMany({ where: { productId: id } });
-        if (input.attributeIds.length > 0) {
-          await tx.productAttribute.createMany({
-            data: input.attributeIds.map((attributeId) => ({
-              productId: id,
-              attributeId,
-            })),
-          });
-        }
-      }
+
 
       // 4. Replace Variants (Variable only)
       // Note: In a production app, we would usually update existing variants by ID to preserve Order items.
       // For this assignment, we do a full replacement of variants if the array is provided.
-      if (product.type === 'VARIABLE' && input.variants !== undefined) {
+      if (product.hasVariants && input.variants !== undefined) {
         // Delete old variants (Cascades to VariantAttributeValue)
         await tx.productVariant.deleteMany({ where: { productId: id } });
         
@@ -263,9 +283,19 @@ export class ProductService {
               sku: variant.sku,
               price: variant.price,
               stock: variant.stock,
-              imageId: variant.imageId,
             },
           });
+
+          if (variant.imageId) {
+            await tx.productMedia.create({
+              data: {
+                productId: id,
+                variantId: createdVariant.id,
+                mediaId: variant.imageId,
+                isPrimary: true,
+              }
+            });
+          }
 
           await tx.variantAttributeValue.createMany({
             data: variant.attributeValueIds.map((attributeValueId) => ({
@@ -276,10 +306,15 @@ export class ProductService {
         }
       }
 
-      return tx.product.findUnique({
+      const updatedProduct = await tx.product.findUnique({
         where: { id },
         include: productInclude,
       });
+
+      return {
+        ...updatedProduct,
+        type: updatedProduct?.hasVariants ? 'VARIABLE' : 'SIMPLE',
+      };
     });
   }
 
@@ -288,7 +323,7 @@ export class ProductService {
     if (!product) throw new NotFoundError('Product not found');
 
     // Due to Cascade deletes in the schema, deleting the product will automatically delete:
-    // ProductMedia, ProductAttribute, ProductVariant, and VariantAttributeValue
+    // ProductMedia, ProductVariant, and VariantAttributeValue
     await prisma.product.delete({ where: { id } });
 
     return { message: 'Product deleted successfully' };
