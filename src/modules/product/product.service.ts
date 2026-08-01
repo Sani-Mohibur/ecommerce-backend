@@ -171,7 +171,7 @@ export class ProductService {
                 productId: product.id,
                 variantId: createdVariant.id,
                 mediaId: variant.imageId,
-                isPrimary: true,
+                isThumbnail: true,
               }
             });
           }
@@ -292,7 +292,7 @@ export class ProductService {
                 productId: id,
                 variantId: createdVariant.id,
                 mediaId: variant.imageId,
-                isPrimary: true,
+                isThumbnail: true,
               }
             });
           }

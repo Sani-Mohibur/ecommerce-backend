@@ -227,7 +227,7 @@ export class CategoryService {
       const parent = await prisma.category.findUnique({
         where: { id: currentId },
         select: { parentId: true },
-      });
+      }) as { parentId: number | null } | null;
 
       currentId = parent?.parentId ?? null;
     }
